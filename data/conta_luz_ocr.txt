@@ -1,0 +1,8 @@
+CPFL ENERGIA - CONTA DE ENERGIA ELÉTRICA
+Cliente: LUCAS MENDES
+Mês de Referência: NOV/2026
+Data de Vencimento: 10/11/2026
+Consumo Faturado: 235 kWh
+Bandeira Tarifária: Amarela
+TOTAL A PAGAR: R$ 210,50
+Código de Barras: 83640000002-1 10500048100-4 12345678901-2 00000000000-0

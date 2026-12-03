@@ -1,0 +1,7 @@
+data_vencimento,descricao,categoria,valor,forma_pagamento
+2026-11-05,Aluguel Apartamento,Moradia,1450.00,Pix
+2026-11-10,Conta de Energia Elétrica,Moradia,210.50,Boleto
+2026-11-10,Conta de Água,Moradia,85.00,Boleto
+2026-11-12,Internet Fibra 500Mb,Moradia,119.90,Débito Automático
+2026-11-15,Financiamento Veículo (Parcela 18/48),Transporte,680.00,Boleto
+2026-11-20,Academia Smart,Saúde,109.90,Débito Automático

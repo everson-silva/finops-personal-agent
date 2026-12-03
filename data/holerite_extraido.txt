@@ -1,0 +1,15 @@
+DEMONSTRATIVO DE PAGAMENTO DE SALÁRIO
+Competência: 11/2026
+Empresa: Tech Solutions Ltda - CNPJ: 12.345.678/0001-99
+Funcionário: Lucas Mendes | Cargo: Analista de Suporte
+
+VENCIMENTOS:
+- Salário Base: R$ 5.850,00
+
+DESCONTOS:
+- INSS: R$ 638,20
+- IRRF: R$ 411,80
+
+TOTAL VENCIMENTOS: R$ 5.850,00
+TOTAL DESCONTOS: R$ 1.050,00
+VALOR LÍQUIDO A RECEBER: R$ 4.800,00
