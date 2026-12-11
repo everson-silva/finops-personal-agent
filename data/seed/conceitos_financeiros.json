@@ -1,0 +1,50 @@
+[
+  {
+    "nome": "Reserva de Emergência",
+    "categoria": "planejamento",
+    "risco": "baixo",
+    "rentabilidade": "100% da Selic ou 100% do CDI (com liquidez diária)",
+    "aporte_minimo": 30.00,
+    "indicado_para": "Qualquer pessoa que queira construir um colchão de 3 a 6 meses de gastos essenciais para imprevistos"
+  },
+  {
+    "nome": "Regra 50-30-20",
+    "categoria": "orcamento",
+    "risco": "nenhum",
+    "rentabilidade": "Não se aplica (método de organização)",
+    "aporte_minimo": 0.00,
+    "indicado_para": "Iniciantes que precisam dividir a renda líquida entre necessidades (50%), desejos (30%) e metas/reservas (20%)"
+  },
+  {
+    "nome": "Tesouro Selic",
+    "categoria": "renda_fixa",
+    "risco": "baixo",
+    "rentabilidade": "100% da Selic",
+    "aporte_minimo": 30.00,
+    "indicado_para": "Reserva de emergência e iniciantes que buscam segurança e resgate diário"
+  },
+  {
+    "nome": "CDB Liquidez Diária",
+    "categoria": "renda_fixa",
+    "risco": "baixo",
+    "rentabilidade": "100% a 102% do CDI",
+    "aporte_minimo": 100.00,
+    "indicado_para": "Quem busca segurança com rendimento diário e proteção do FGC"
+  },
+  {
+    "nome": "LCI/LCA",
+    "categoria": "renda_fixa",
+    "risco": "baixo",
+    "rentabilidade": "95% do CDI",
+    "aporte_minimo": 1000.00,
+    "indicado_para": "Quem pode esperar o prazo de carência (isento de Imposto de Renda)"
+  },
+  {
+    "nome": "Fundo Imobiliário (FII)",
+    "categoria": "fundo",
+    "risco": "medio",
+    "rentabilidade": "Dividend Yield (DY) costuma ficar entre 6% a 12% ao ano",
+    "aporte_minimo": 100.00,
+    "indicado_para": "Quem busca entender renda recorrente mensal e diversificação, aceitando oscilação na cota"
+  }
+]
