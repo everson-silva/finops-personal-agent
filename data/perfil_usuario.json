@@ -1,9 +1,29 @@
 {
   "nome": "Lucas Mendes",
+  "idade": 28,
+  "profissao": "Analista de Suporte",
   "renda_liquida_mensal": 4800.00,
   "dia_pagamento": 5,
-  "objetivo_principal": "Montar uma reserva de emergência de R$ 10.000,00",
+  "nivel_conhecimento_financeiro": "iniciante",
+  "objetivo_principal": "Montar uma reserva de emergência",
+  "patrimonio_total": 1800.00,
+  "reserva_emergencia_atual": 1200.00,
   "meta_economia_mensal": 500.00,
+  "aceita_risco": false,
+  "metas": [
+    {
+      "meta": "Montar reserva de emergência",
+      "valor_atual": 1200.00,
+      "valor_necessario": 10000.00,
+      "prazo": "2027-12"
+    },
+    {
+      "meta": "Quitar parcelas antecipadas do financiamento do veículo",
+      "valor_atual": 0.00,
+      "valor_necessario": 4000.00,
+      "prazo": "2028-06"
+    }
+  ],
   "preferencias": {
     "tom_comunicacao": "informal_acolhedor",
     "alertar_gastos_acima_percentual": 10
