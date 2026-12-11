@@ -8,8 +8,8 @@ base_agente_renda_fixa.json
 
 # Comprovantes, faturas e extratos enviados localmente para teste/OCR
 uploads/
-*.pdf
-!docs/*.pdf
+#*.pdf
+#!docs/*.pdf
 
 # Bancos de dados locais e volumes persistentes
 *.db
