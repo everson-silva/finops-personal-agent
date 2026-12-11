@@ -4,3 +4,5 @@ requests
 pypdf
 pillow
 pytesseract
+psycopg[binary]
+pgvector

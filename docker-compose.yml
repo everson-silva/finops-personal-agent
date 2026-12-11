@@ -1,0 +1,17 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: lume-tally-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: lume_user
+      POSTGRES_PASSWORD: lume_password
+      POSTGRES_DB: lume_tally
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./sql/init.sql:/docker-entrypoint-initdb.d/init.sql
+
+volumes:
+  pgdata:

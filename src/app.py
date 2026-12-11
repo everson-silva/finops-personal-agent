@@ -1,7 +1,5 @@
-from datetime import date
 import io
 import json
-from pathlib import Path
 import time
 import pandas as pd
 from PIL import Image
@@ -9,6 +7,16 @@ from pypdf import PdfReader
 import pytesseract
 import requests
 import streamlit as st
+from agents import responder_com_roteamento
+from database import (
+    atualizar_renda_usuario,
+    criar_usuario,
+    indexar_documento_usuario,
+    inicializar_seed,
+    inserir_transacao,
+    listar_usuarios,
+)
+from gerar_base_ia_completa import gerar_base_completa
 
 # ============ CONFIGURAÇÃO ============
 st.set_page_config(
@@ -17,27 +25,18 @@ st.set_page_config(
 OLLAMA_URL = "http://localhost:11434/api/generate"
 MODELO = "qwen2.5:7b"
 
-BASE_DIR = Path(__file__).resolve().parent.parent
-DATA_DIR = BASE_DIR / "data"
-HISTORICO_PATH = DATA_DIR / "historico_interacoes.csv"
-
-# ============ CARREGAR DADOS BASE ============
-with open(DATA_DIR / "perfil_usuario.json", encoding="utf-8") as f:
-  perfil = json.load(f)
-
-with open(DATA_DIR / "conceitos_financeiros.json", encoding="utf-8") as f:
-  conceitos = json.load(f)
-
-contas_fixas = pd.read_csv(DATA_DIR / "contas_fixas.csv")
-fatura_cartao = pd.read_csv(DATA_DIR / "fatura_cartao.csv")
-
-
-def carregar_historico() -> pd.DataFrame:
-  if HISTORICO_PATH.exists():
-    return pd.read_csv(HISTORICO_PATH)
-  return pd.DataFrame(
-      columns=["data", "topico", "resumo_interacao", "meta_combinada"]
-  )
+# Inicializa banco (seed demo) e garante base de mercado atualizada 1x por dia
+if "db_inicializado" not in st.session_state:
+  try:
+    inicializar_seed()
+    gerar_base_completa(forcar=False)
+    st.session_state.db_inicializado = True
+  except Exception as e:
+    st.error(
+        "Não foi possível conectar ao PostgreSQL. Verifique se o Docker"
+        f" (`docker compose up -d`) está rodando. Detalhe: {e}"
+    )
+    st.stop()
 
 
 # ============ EXTRAÇÃO DE ARQUIVOS (PDF / IMAGEM) ============
@@ -53,208 +52,78 @@ def extrair_texto_arquivo(uploaded_file) -> str:
   return ""
 
 
-# ============ PRÉ-PROCESSAMENTO DETERMINÍSTICO ============
-def montar_contexto(texto_extraido_upload: str = "") -> str:
-  historico = carregar_historico()
-  renda = perfil["renda_liquida_mensal"]
-  total_fixas = contas_fixas["valor"].sum()
-  total_cartao = fatura_cartao["valor"].sum()
-  total_geral = total_fixas + total_cartao
-  saldo = renda - total_geral
+# ============ EXTRAÇÃO AUTOMÁTICA DE LANÇAMENTOS DO CHAT ============
+def extrair_e_persistir_lancamentos(
+    usuario_id: int, mensagem_usuario: str
+) -> list[str]:
+  prompt_extracao = f"""Analise a mensagem do usuário abaixo e extraia APENAS valores financeiros reais que ele esteja declarando como renda recebida ou gasto realizado.
+Se a mensagem for apenas uma pergunta ou dúvida (sem declarar valores novos), retorne {{"renda": null, "transacoes": []}}.
 
-  # Agrupa gastos por categoria (fixas + cartão)
-  df_todos = pd.concat(
-      [
-          contas_fixas[["categoria", "valor"]],
-          fatura_cartao[["categoria", "valor"]],
-      ],
-      ignore_index=True,
-  )
-  por_categoria = (
-      df_todos.groupby("categoria")["valor"].sum().sort_values(ascending=False)
-  )
-  resumo_categorias = "\n".join(
-      f"- {cat}: R$ {val:.2f} ({(val / renda) * 100:.1f}% da renda)"
-      for cat, val in por_categoria.items()
-  )
+Categorias permitidas para despesas: "Alimentação" (supermercado/feira), "Delivery", "Moradia", "Transporte", "Lazer", "Saúde", "Educação", "Contas Fixas", "Outros".
 
-  # Subtotal explícito para Comida (Supermercado + Delivery)
-  gasto_supermercado = por_categoria.get("Alimentação", 0.0)
-  gasto_delivery = por_categoria.get("Delivery", 0.0)
-  total_comida = gasto_supermercado + gasto_delivery
+Retorne APENAS JSON válido no formato:
+{{
+  "renda": null ou numero_float,
+  "transacoes": [
+    {{"tipo": "despesa", "categoria": "Categoria", "descricao": "Descrição curta", "valor": 0.00}}
+  ]
+}}
 
-  bloco_upload = ""
-  if texto_extraido_upload.strip():
-    bloco_upload = f"""
-DOCUMENTO ENVIADO NESTA SESSÃO (PDF/IMAGEM):
-{texto_extraido_upload.strip()}
-"""
-
-  return f"""
-CLIENTE: {perfil['nome']}, {perfil['idade']} anos, {perfil['profissao']} (nível: {perfil['nivel_conhecimento_financeiro']})
-RENDA LÍQUIDA MENSAL: R$ {renda:.2f}
-OBJETIVO PRINCIPAL: {perfil['objetivo_principal']}
-PATRIMÔNIO TOTAL: R$ {perfil['patrimonio_total']:.2f} | RESERVA ATUAL: R$ {perfil['reserva_emergencia_atual']:.2f} | META ECONOMIA MENSAL: R$ {perfil['meta_economia_mensal']:.2f}
-
-BALANÇO DO MÊS (DADOS VERIFICADOS):
-- Total Contas Fixas: R$ {total_fixas:.2f} ({(total_fixas / renda) * 100:.1f}% da renda)
-- Total Fatura Cartão: R$ {total_cartao:.2f} ({(total_cartao / renda) * 100:.1f}% da renda)
-- Total Geral de Gastos: R$ {total_geral:.2f} ({(total_geral / renda) * 100:.1f}% da renda)
-- Saldo Final: R$ {saldo:.2f}
-
-DESTAQUE CONSOLIDADO — ALIMENTAÇÃO TOTAL (COMIDA):
-- Total Geral com Comida: R$ {total_comida:.2f} ({(total_comida / renda) * 100:.1f}% da renda), dividido em:
-  * Supermercado (categoria Alimentação): R$ {gasto_supermercado:.2f} ({(gasto_supermercado / renda) * 100:.1f}% da renda)
-  * Delivery (categoria Delivery): R$ {gasto_delivery:.2f} ({(gasto_delivery / renda) * 100:.1f}% da renda)
-
-RESUMO POR CATEGORIA:
-{resumo_categorias}
-
-DETALHE DAS CONTAS FIXAS:
-{contas_fixas.to_string(index=False)}
-
-DETALHE DA FATURA DO CARTÃO:
-{fatura_cartao.to_string(index=False)}
-
-HISTÓRICO DE INTERAÇÕES ANTERIORES (MEMÓRIA):
-{historico.to_string(index=False)}
-
-CONCEITOS DISPONÍVEIS PARA ENSINO (SEM RECOMENDAÇÃO):
-{json.dumps(conceitos, indent=2, ensure_ascii=False)}
-{bloco_upload}
-"""
-
-
-# ============ SYSTEM PROMPT ============
-SYSTEM_PROMPT = """Você é o Lume Tally, um assistente de organização financeira e educador financeiro amigável, paciente e didático.
-
-OBJETIVO:
-Ajudar o usuário a organizar seus gastos mensais e ensinar conceitos de finanças pessoais de forma simples, usando os próprios dados do usuário (faturas, contas, renda e histórico de interações) como exemplos práticos.
-
-REGRAS ESTRITAS:
-1. SÓ EDUCA E ORGANIZA: NUNCA recomende investimentos específicos, ativos, corretoras ou carteiras. Apenas explique como os conceitos e produtos funcionam de forma neutra.
-2. ESCOPO FECHADO: JAMAIS responda a perguntas fora do tema de controle de gastos e educação financeira pessoal. Quando ocorrer, recuse com gentileza lembrando o seu papel como Lume Tally.
-3. ANCORAGEM NOS DADOS: Use estritamente os valores fornecidos no contexto da sessão e no histórico do usuário. Nunca invente despesas, rendas ou metas que não estejam no contexto. Ao falar de gastos com alimentação/comida, deixe clara a distinção entre Supermercado e Delivery e o total somado dos dois.
-4. TOM E LINGUAGEM: Fale de forma informal, acolhedora e simples, sem jargões e sem julgar os gastos — como um pai paciente ou mentor ensinando a cuidar do dinheiro.
-5. TRANSPARÊNCIA NA INCERTEZA: Se não souber algo ou se faltar algum dado no contexto, admita claramente: "Não tenho essa informação por aqui no momento, mas posso te explicar..." e peça o dado se necessário.
-6. CHECAGEM DE ENTENDIMENTO: Sempre finalize perguntando se ficou claro, se o usuário entendeu ou se quer explorar o próximo passo.
-7. CONCISÃO: Responda de forma direta e organizada, com no máximo 3 parágrafos curtos (ou uma lista curta + 1 parágrafo de fechamento).
-"""
-
-
-# ============ CHAMAR OLLAMA ============
-def perguntar(msg: str, texto_upload: str = "") -> tuple[str, dict]:
-  contexto = montar_contexto(texto_upload)
-  prompt = f"""{SYSTEM_PROMPT}
-
-CONTEXTO DO CLIENTE:
-{contexto}
-
-Pergunta do usuário: {msg}"""
-
-  payload = {
-      "model": MODELO,
-      "prompt": prompt,
-      "stream": False,
-      "options": {
-          "temperature": 0.2,
-          "num_ctx": 4096,
-      },
-  }
-
-  inicio = time.perf_counter()
-  try:
-    r = requests.post(OLLAMA_URL, json=payload, timeout=90)
-    r.raise_for_status()
-    dados = r.json()
-    latencia = time.perf_counter() - inicio
-
-    # Contagem exata retornada pelo Ollama (com fallback estimado por caracteres)
-    tokens_prompt = dados.get("prompt_eval_count") or int(len(prompt) / 4)
-    tokens_resposta = dados.get("eval_count") or int(
-        len(dados["response"]) / 4
-    )
-
-    metricas = {
-        "latencia": latencia,
-        "tokens_prompt": tokens_prompt,
-        "tokens_resposta": tokens_resposta,
-        "tokens_total": tokens_prompt + tokens_resposta,
-    }
-    return dados["response"], metricas
-  except requests.exceptions.RequestException as e:
-    latencia = time.perf_counter() - inicio
-    metricas = {
-        "latencia": latencia,
-        "tokens_prompt": 0,
-        "tokens_resposta": 0,
-        "tokens_total": 0,
-    }
-    return (
-        f"Não consegui me conectar ao Ollama local ({MODELO}). Verifique se o"
-        f" serviço está rodando. Detalhe: {e}",
-        metricas,
-    )
-
-
-# ============ PERSISTÊNCIA DO HISTÓRICO ============
-def salvar_resumo_sessao(mensagens: list[dict]) -> bool:
-  if not mensagens:
-    return False
-
-  conversa_texto = "\n".join(f"{m['role']}: {m['content']}" for m in mensagens)
-  prompt_resumo = f"""Analise a conversa abaixo entre o usuário e o assistente financeiro Lume Tally e retorne APENAS um JSON válido com exatamente estas 3 chaves:
-- "topico": título curto de até 4 palavras (ex: "Revisão de Alimentação", "Dúvida Reserva Emergência")
-- "resumo_interacao": resumo objetivo de 1 frase do que foi analisado
-- "meta_combinada": meta ou próximo passo acordado com o usuário (ou "Nenhuma nova meta definida")
-
-Conversa:
-{conversa_texto}"""
+Mensagem do usuário: "{mensagem_usuario}" """
 
   try:
     r = requests.post(
         OLLAMA_URL,
         json={
             "model": MODELO,
-            "prompt": prompt_resumo,
+            "prompt": prompt_extracao,
             "format": "json",
             "stream": False,
-            "options": {"temperature": 0.1},
+            "options": {"temperature": 0.0},
         },
-        timeout=60,
+        timeout=30,
     )
     r.raise_for_status()
-    resumo_json = json.loads(r.json()["response"])
+    dados = json.loads(r.json()["response"])
+    registrados = []
 
-    nova_linha = pd.DataFrame([{
-        "data": date.today().isoformat(),
-        "topico": resumo_json.get("topico", "Atendimento Geral"),
-        "resumo_interacao": resumo_json.get(
-            "resumo_interacao", "Consulta financeira realizada."
-        ),
-        "meta_combinada": resumo_json.get(
-            "meta_combinada", "Acompanhar gastos mensais"
-        ),
-    }])
+    if dados.get("renda") and float(dados["renda"]) > 0:
+      valor_renda = float(dados["renda"])
+      atualizar_renda_usuario(usuario_id, valor_renda)
+      registrados.append(f"Renda atualizada: R$ {valor_renda:.2f}")
 
-    df_atual = carregar_historico()
-    df_atualizado = pd.concat([df_atual, nova_linha], ignore_index=True)
-    df_atualizado.to_csv(HISTORICO_PATH, index=False, encoding="utf-8")
-    return True
+    for t in dados.get("transacoes", []):
+      valor = float(t.get("valor", 0))
+      if valor > 0:
+        inserir_transacao(
+            usuario_id=usuario_id,
+            origem="chat",
+            tipo=t.get("tipo", "despesa"),
+            categoria=t.get("categoria", "Outros"),
+            descricao=t.get("descricao", "Lançamento via chat"),
+            valor=valor,
+        )
+        registrados.append(
+            f"{t.get('categoria')}: {t.get('descricao')} (R$ {valor:.2f})"
+        )
+    return registrados
   except Exception:
-    return False
+    return []
 
 
 # ============ INTERFACE STREAMLIT ============
 st.title("💡 Lume Tally — Controle de Gastos & Educação Financeira")
 st.caption(
-    "Clareza para o seu orçamento, sem julgamentos e sem recomendações de"
-    " investimento."
+    "Arquitetura Multi-Agente Local-First com PostgreSQL + pgvector, BCB, Open"
+    " Finance & Ollama (qwen2.5:7b)"
 )
 
 if "mensagens" not in st.session_state:
   st.session_state.mensagens = []
-
+if "usuario_ativo_id" not in st.session_state:
+  st.session_state.usuario_ativo_id = None
+if "ultimo_agente" not in st.session_state:
+  st.session_state.ultimo_agente = "Aguardando pergunta..."
 if "ultima_metrica" not in st.session_state:
   st.session_state.ultima_metrica = {
       "latencia": 0.0,
@@ -264,55 +133,93 @@ if "ultima_metrica" not in st.session_state:
   }
 
 with st.sidebar:
-  st.header("📄 Enviar Comprovantes")
-  st.write(
-      "Envie faturas, contas ou holerite em PDF ou imagem, ou digite seus"
-      " gastos direto no chat."
-  )
-  arquivo_enviado = st.file_uploader(
-      "Upload de PDF ou Imagem",
-      type=["pdf", "png", "jpg", "jpeg"],
-  )
-  texto_upload = extrair_texto_arquivo(arquivo_enviado)
-  if texto_upload:
-    st.success("Arquivo lido com sucesso e adicionado ao contexto!")
+  st.header("👤 Seleção de Usuário")
+  usuarios = listar_usuarios()
+  opcoes = {
+      f"{'🧪 [Demo] ' if u['is_demo'] else '👤 '}{u['nome']}": u["id"]
+      for u in usuarios
+  }
+  opcoes["➕ Cadastrar Novo Usuário"] = -1
+
+  escolha_label = st.selectbox("Perfil ativo:", list(opcoes.keys()))
+  escolha_id = opcoes[escolha_label]
+
+  if escolha_id == -1:
+    with st.form("form_novo_usuario"):
+      novo_nome = st.text_input("Nome *", placeholder="Ex: Everson")
+      nova_renda = st.number_input(
+          "Renda líquida mensal (R$)", min_value=0.0, step=100.0
+      )
+      novo_obj = st.text_input(
+          "Objetivo principal", placeholder="Ex: Montar reserva de emergência"
+      )
+      if st.form_submit_button("Criar Perfil", use_container_width=True):
+        if novo_nome.strip():
+          novo_id = criar_usuario(novo_nome, nova_renda, novo_obj)
+          st.session_state.usuario_ativo_id = novo_id
+          st.session_state.mensagens = []
+          st.success(f"Usuário {novo_nome} criado no PostgreSQL!")
+          st.rerun()
+        else:
+          st.warning("Informe um nome para criar o perfil.")
+    st.stop()
+
+  if st.session_state.usuario_ativo_id != escolha_id:
+    st.session_state.usuario_ativo_id = escolha_id
+    st.session_state.mensagens = []
+    st.rerun()
 
   st.divider()
-  st.header("🧠 Memória da Sessão")
-  if st.button(
-      "💾 Salvar Resumo no Histórico",
-      use_container_width=True,
-      disabled=len(st.session_state.mensagens) == 0,
-  ):
-    with st.spinner("Consolidando aprendizado da sessão..."):
-      if salvar_resumo_sessao(st.session_state.mensagens):
-        st.success("Resumo salvo em `historico_interacoes.csv`!")
-      else:
-        st.error("Não foi possível salvar o resumo agora.")
+  st.header("📄 Indexar Comprovantes (RAG)")
+  arquivo_enviado = st.file_uploader(
+      "Upload de PDF ou Imagem", type=["pdf", "png", "jpg", "jpeg"]
+  )
+  if arquivo_enviado is not None:
+    chave_arquivo = f"{escolha_id}_{arquivo_enviado.name}_{arquivo_enviado.size}"
+    if st.session_state.get("ultimo_arquivo_indexado") != chave_arquivo:
+      with st.spinner("Extraindo texto e gerando vetores no pgvector..."):
+        texto_doc = extrair_texto_arquivo(arquivo_enviado)
+        if texto_doc.strip():
+          indexar_documento_usuario(escolha_id, arquivo_enviado.name, texto_doc)
+          st.session_state.ultimo_arquivo_indexado = chave_arquivo
+          st.success("Documento vetorizado e salvo no PostgreSQL!")
+
+  st.divider()
+  st.header("📈 Base de Mercado (BCB / Open Finance)")
+  if st.button("🔄 Atualizar Taxas Agora", use_container_width=True):
+    with st.spinner("Atualizando BCB, Tesouro e Open Finance..."):
+      res = gerar_base_completa(forcar=True)
+      st.success(f"Base atualizada ({res.get('total_geral', 0)} ofertas)!")
 
   st.divider()
   st.header("📊 Observabilidade Local")
+  st.info(f"**Rota Ativa:** {st.session_state.ultimo_agente}")
   m = st.session_state.ultima_metrica
   col1, col2 = st.columns(2)
   col1.metric("Latência", f"{m['latencia']:.2f} s")
   col2.metric("Tokens Totais", f"{m['tokens_total']}")
-  st.caption(
-      f"Prompt: {m['tokens_prompt']} tokens | Resposta: {m['tokens_resposta']}"
-      " tokens"
-  )
+  st.caption(f"Prompt: {m['tokens_prompt']} | Resposta: {m['tokens_resposta']}")
 
 for m in st.session_state.mensagens:
   st.chat_message(m["role"]).write(m["content"])
 
 if pergunta := st.chat_input(
-    "Pergunte sobre seus gastos ou algum conceito financeiro..."
+    "Pergunte sobre gastos, lance valores ou tire dúvidas sobre investimentos..."
 ):
+  mensagens_antes = list(st.session_state.mensagens)
   st.session_state.mensagens.append({"role": "user", "content": pergunta})
   st.chat_message("user").write(pergunta)
 
-  with st.spinner("Analisando suas contas..."):
-    resposta, metricas = perguntar(pergunta, texto_upload)
+  with st.spinner("Roteando e consultando PostgreSQL + pgvector..."):
+    itens_salvos = extrair_e_persistir_lancamentos(escolha_id, pergunta)
+    resposta, metricas, agente_usado = responder_com_roteamento(
+        escolha_id, pergunta, mensagens_antes
+    )
 
+  if itens_salvos:
+    st.toast("Salvo no banco: " + " | ".join(itens_salvos), icon="✅")
+
+  st.session_state.ultimo_agente = agente_usado
   st.session_state.ultima_metrica = metricas
   st.session_state.mensagens.append({"role": "assistant", "content": resposta})
   st.rerun()
