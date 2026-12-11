@@ -120,8 +120,9 @@ def indexar_ofertas_mercado_lote(ofertas: list[dict]) -> int:
 def buscar_contexto_vetorial(
     usuario_id: int, pergunta: str, limite: int = 5
 ) -> str:
-  """Busca semântica no pgvector (documentos do usuário + base educativa/mercado global)."""
+  """Busca semântica no pgvector priorizando documentos do usuário e complementando com base global."""
   emb = gerar_embedding(pergunta)
+  resultados = []
   with get_conn() as conn:
     with conn.cursor() as cur:
       if emb is not None:
@@ -129,12 +130,24 @@ def buscar_contexto_vetorial(
             """
             SELECT fonte, conteudo
             FROM documentos_vetoriais
-            WHERE usuario_id = %s OR usuario_id IS NULL
+            WHERE usuario_id = %s
             ORDER BY embedding <=> %s::vector
             LIMIT %s;
             """,
             (usuario_id, emb, limite),
         )
+        resultados.extend(cur.fetchall())
+        cur.execute(
+            """
+            SELECT fonte, conteudo
+            FROM documentos_vetoriais
+            WHERE usuario_id IS NULL
+            ORDER BY embedding <=> %s::vector
+            LIMIT %s;
+            """,
+            (emb, limite),
+        )
+        resultados.extend(cur.fetchall())
       else:
         cur.execute(
             """
@@ -143,9 +156,9 @@ def buscar_contexto_vetorial(
             WHERE usuario_id = %s OR usuario_id IS NULL
             LIMIT %s;
             """,
-            (usuario_id, limite),
+            (usuario_id, limite * 2),
         )
-      resultados = cur.fetchall()
+        resultados.extend(cur.fetchall())
 
   if not resultados:
     return "Nenhum trecho complementar encontrado."

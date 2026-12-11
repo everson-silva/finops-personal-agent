@@ -1,5 +1,6 @@
 import streamlit as st
 from agents import (
+    extrair_e_persistir_documento,
     extrair_e_persistir_lancamentos,
     responder_com_roteamento,
     salvar_resumo_sessao,
@@ -10,6 +11,7 @@ from db import (
     indexar_documento_usuario,
     inicializar_seed,
     listar_usuarios,
+    obter_dados_completos_usuario,
 )
 from pipelines import extrair_texto_arquivo, sincronizar_base_mercado
 
@@ -41,6 +43,8 @@ if "usuario_ativo_id" not in st.session_state:
   st.session_state.usuario_ativo_id = None
 if "ultimo_agente" not in st.session_state:
   st.session_state.ultimo_agente = "Aguardando pergunta..."
+if "arquivos_processados" not in st.session_state:
+  st.session_state.arquivos_processados = set()
 if "ultima_metrica" not in st.session_state:
   st.session_state.ultima_metrica = {
       "latencia": 0.0,
@@ -88,18 +92,63 @@ with st.sidebar:
 
   st.divider()
   st.header("📄 Indexar Comprovantes (RAG)")
-  arquivo_enviado = st.file_uploader(
-      "Upload de PDF ou Imagem", type=["pdf", "png", "jpg", "jpeg"]
+  arquivos_enviados = st.file_uploader(
+      "Upload de PDFs ou Imagens (múltiplos)",
+      type=["pdf", "png", "jpg", "jpeg"],
+      accept_multiple_files=True,
   )
-  if arquivo_enviado is not None:
-    chave_arquivo = f"{escolha_id}_{arquivo_enviado.name}_{arquivo_enviado.size}"
-    if st.session_state.get("ultimo_arquivo_indexado") != chave_arquivo:
-      with st.spinner("Extraindo texto e gerando vetores no pgvector..."):
-        texto_doc = extrair_texto_arquivo(arquivo_enviado)
-        if texto_doc.strip():
-          indexar_documento_usuario(escolha_id, arquivo_enviado.name, texto_doc)
-          st.session_state.ultimo_arquivo_indexado = chave_arquivo
-          st.success("Documento vetorizado e salvo no PostgreSQL!")
+  if arquivos_enviados:
+    novos_arquivos = [
+        arq
+        for arq in arquivos_enviados
+        if f"{escolha_id}_{arq.name}_{arq.size}"
+        not in st.session_state.arquivos_processados
+    ]
+    if novos_arquivos:
+      with st.spinner(
+          f"Processando {len(novos_arquivos)} comprovante(s) no PostgreSQL + pgvector..."
+      ):
+        total_itens = 0
+        for arq in novos_arquivos:
+          chave_arq = f"{escolha_id}_{arq.name}_{arq.size}"
+          texto_doc = extrair_texto_arquivo(arq)
+          if texto_doc.strip():
+            indexar_documento_usuario(escolha_id, arq.name, texto_doc)
+            itens_doc = extrair_e_persistir_documento(
+                escolha_id, arq.name, texto_doc
+            )
+            total_itens += len(itens_doc)
+            if itens_doc:
+              st.toast(
+                  f"{arq.name}: " + " | ".join(itens_doc[:3]),
+                  icon="📄",
+              )
+            else:
+              st.warning(
+                  f"⚠️ `{arq.name}` vetorizado no pgvector, mas nenhum item JSON foi extraído."
+              )
+          st.session_state.arquivos_processados.add(chave_arq)
+
+        if total_itens > 0:
+          st.success(
+              f"{len(novos_arquivos)} arquivo(s) processado(s) e {total_itens} lançamento(s) salvos no PostgreSQL!"
+          )
+          st.rerun()
+
+  # Resumo rápido do estado atual no PostgreSQL para transparência imediata
+  dados_sb = obter_dados_completos_usuario(escolha_id)
+  df_t_sb = dados_sb["transacoes"]
+  qtd_desp = (
+      len(df_t_sb[df_t_sb["tipo"] == "despesa"]) if not df_t_sb.empty else 0
+  )
+  total_desp_sb = (
+      df_t_sb[df_t_sb["tipo"] == "despesa"]["valor"].sum()
+      if not df_t_sb.empty
+      else 0.0
+  )
+  st.caption(
+      f"🗄️ **Banco SQL:** {qtd_desp} despesa(s) | Total: **R$ {total_desp_sb:.2f}**"
+  )
 
   st.divider()
   st.header("📈 Base de Mercado (BCB / Open Finance)")
