@@ -1,35 +1,26 @@
-import io
-import json
-import time
-import pandas as pd
-from PIL import Image
-from pypdf import PdfReader
-import pytesseract
-import requests
 import streamlit as st
-from agents import responder_com_roteamento
-from database import (
-    atualizar_renda_usuario,
+from agents import (
+    extrair_e_persistir_lancamentos,
+    responder_com_roteamento,
+    salvar_resumo_sessao,
+)
+from config import LLM_MODEL
+from db import (
     criar_usuario,
     indexar_documento_usuario,
     inicializar_seed,
-    inserir_transacao,
     listar_usuarios,
 )
-from gerar_base_ia_completa import gerar_base_completa
+from pipelines import extrair_texto_arquivo, sincronizar_base_mercado
 
-# ============ CONFIGURAÇÃO ============
 st.set_page_config(
     page_title="Lume Tally — Assistente Financeiro", page_icon="💡", layout="wide"
 )
-OLLAMA_URL = "http://localhost:11434/api/generate"
-MODELO = "qwen2.5:7b"
 
-# Inicializa banco (seed demo) e garante base de mercado atualizada 1x por dia
 if "db_inicializado" not in st.session_state:
   try:
     inicializar_seed()
-    gerar_base_completa(forcar=False)
+    sincronizar_base_mercado(forcar=False)
     st.session_state.db_inicializado = True
   except Exception as e:
     st.error(
@@ -38,84 +29,10 @@ if "db_inicializado" not in st.session_state:
     )
     st.stop()
 
-
-# ============ EXTRAÇÃO DE ARQUIVOS (PDF / IMAGEM) ============
-def extrair_texto_arquivo(uploaded_file) -> str:
-  if uploaded_file is None:
-    return ""
-  if uploaded_file.type == "application/pdf":
-    leitor = PdfReader(io.BytesIO(uploaded_file.read()))
-    return "\n".join(pagina.extract_text() or "" for pagina in leitor.pages)
-  if uploaded_file.type.startswith("image/"):
-    imagem = Image.open(io.BytesIO(uploaded_file.read()))
-    return pytesseract.image_to_string(imagem, lang="por")
-  return ""
-
-
-# ============ EXTRAÇÃO AUTOMÁTICA DE LANÇAMENTOS DO CHAT ============
-def extrair_e_persistir_lancamentos(
-    usuario_id: int, mensagem_usuario: str
-) -> list[str]:
-  prompt_extracao = f"""Analise a mensagem do usuário abaixo e extraia APENAS valores financeiros reais que ele esteja declarando como renda recebida ou gasto realizado.
-Se a mensagem for apenas uma pergunta ou dúvida (sem declarar valores novos), retorne {{"renda": null, "transacoes": []}}.
-
-Categorias permitidas para despesas: "Alimentação" (supermercado/feira), "Delivery", "Moradia", "Transporte", "Lazer", "Saúde", "Educação", "Contas Fixas", "Outros".
-
-Retorne APENAS JSON válido no formato:
-{{
-  "renda": null ou numero_float,
-  "transacoes": [
-    {{"tipo": "despesa", "categoria": "Categoria", "descricao": "Descrição curta", "valor": 0.00}}
-  ]
-}}
-
-Mensagem do usuário: "{mensagem_usuario}" """
-
-  try:
-    r = requests.post(
-        OLLAMA_URL,
-        json={
-            "model": MODELO,
-            "prompt": prompt_extracao,
-            "format": "json",
-            "stream": False,
-            "options": {"temperature": 0.0},
-        },
-        timeout=30,
-    )
-    r.raise_for_status()
-    dados = json.loads(r.json()["response"])
-    registrados = []
-
-    if dados.get("renda") and float(dados["renda"]) > 0:
-      valor_renda = float(dados["renda"])
-      atualizar_renda_usuario(usuario_id, valor_renda)
-      registrados.append(f"Renda atualizada: R$ {valor_renda:.2f}")
-
-    for t in dados.get("transacoes", []):
-      valor = float(t.get("valor", 0))
-      if valor > 0:
-        inserir_transacao(
-            usuario_id=usuario_id,
-            origem="chat",
-            tipo=t.get("tipo", "despesa"),
-            categoria=t.get("categoria", "Outros"),
-            descricao=t.get("descricao", "Lançamento via chat"),
-            valor=valor,
-        )
-        registrados.append(
-            f"{t.get('categoria')}: {t.get('descricao')} (R$ {valor:.2f})"
-        )
-    return registrados
-  except Exception:
-    return []
-
-
-# ============ INTERFACE STREAMLIT ============
 st.title("💡 Lume Tally — Controle de Gastos & Educação Financeira")
 st.caption(
     "Arquitetura Multi-Agente Local-First com PostgreSQL + pgvector, BCB, Open"
-    " Finance & Ollama (qwen2.5:7b)"
+    f" Finance & Ollama ({LLM_MODEL})"
 )
 
 if "mensagens" not in st.session_state:
@@ -188,8 +105,21 @@ with st.sidebar:
   st.header("📈 Base de Mercado (BCB / Open Finance)")
   if st.button("🔄 Atualizar Taxas Agora", use_container_width=True):
     with st.spinner("Atualizando BCB, Tesouro e Open Finance..."):
-      res = gerar_base_completa(forcar=True)
+      res = sincronizar_base_mercado(forcar=True)
       st.success(f"Base atualizada ({res.get('total_geral', 0)} ofertas)!")
+
+  st.divider()
+  st.header("🧠 Memória da Sessão")
+  if st.button(
+      "💾 Salvar Resumo no Banco",
+      use_container_width=True,
+      disabled=len(st.session_state.mensagens) == 0,
+  ):
+    with st.spinner("Consolidando aprendizado no PostgreSQL..."):
+      if salvar_resumo_sessao(escolha_id, st.session_state.mensagens):
+        st.success("Resumo persistido na tabela `historico_interacoes`!")
+      else:
+        st.error("Erro ao salvar resumo.")
 
   st.divider()
   st.header("📊 Observabilidade Local")

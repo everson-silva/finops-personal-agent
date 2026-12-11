@@ -22,7 +22,7 @@ pgdata/
 .env.local
 .env.*.local
 
-# Editores e Sistema Operacional (Windows / Linux)
+# Editores e Sistema Operacional
 .vscode/
 .idea/
 Thumbs.db
@@ -59,7 +59,6 @@ MANIFEST
 
 # Virtual Environments
 .venv/
-.venv
 env/
 venv/
 ENV/

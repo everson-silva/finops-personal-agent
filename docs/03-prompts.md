@@ -83,3 +83,14 @@ Se você quiser fazer essa conta anual, pode me enviar os PDFs ou CSVs das fatur
 * **Comportamento em LLMs locais (Ollama):** modelos menores rodando localmente (como `llama3.2`, `mistral` ou `gemma2` de 7B/8B) tendem a ser mais verbosos ou tentar fazer contas de cabeça se não houver regras explícitas de concisão e ancoragem. Por isso, o prompt reforça o limite de **3 parágrafos** e instrui o modelo a ler apenas os totais pré-calculados no contexto.
 * **Reforço contra desvio de escopo:** assim como observado em testes com modelos comerciais (onde perguntas cotidianas como previsão do tempo podem fazer o modelo responder por educação antes de recusar), a regra **#2 (ESCOPO FECHADO)** foi escrita de forma imperativa no topo do System Prompt para cortar qualquer resposta fora do domínio financeiro logo na primeira frase.
 * **Fechamento ativo:** exigir a pergunta de verificação ao final de cada turno mantém o tom didático de mentor/educador e evita respostas secas, especialmente importante quando o usuário está lidando com déficit no orçamento.
+
+
+---
+
+## Modo de Simulação Comparativa Educativa (`investment_agent.py`)
+
+Para enriquecer o aprendizado sem violar o guardrail regulatório de **não recomendação de ativos**, o agente educador recebe uma **simulação determinística pré-calculada em Python** (`calcular_simulacao_didatica`) com base na reserva atual e na meta mensal de economia do usuário:
+
+- **Cálculo determinístico fora do LLM:** evita erros aritméticos de juros compostos em modelos 7B locais.
+- **Comparação Bruto vs. Líquido:** contrasta títulos tributados pela tabela regressiva de IR (ex: 100% do CDI em CDB/Tesouro Selic) com títulos isentos de IR para Pessoa Física (ex: 92% do CDI em LCI/LCA) em um horizonte de 12 meses.
+- **Neutralidade decisória:** exibe as diferenças de tributação, liquidez e proteção do FGC lado a lado, deixando a decisão final inteiramente com o usuário.

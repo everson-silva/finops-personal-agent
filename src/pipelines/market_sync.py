@@ -1,15 +1,29 @@
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 import json
+import logging
 from pathlib import Path
+import sys
 import requests
 import urllib3
-from database import get_conn, indexar_ofertas_mercado_lote
+
+# Permite execução direta via CLI: python src/pipelines/market_sync.py
+SRC_ROOT = Path(__file__).resolve().parent.parent
+if str(SRC_ROOT) not in sys.path:
+  sys.path.insert(0, str(SRC_ROOT))
+
+from config import DATA_DIR  # noqa: E402
+from db import (  # noqa: E402
+    indexar_ofertas_mercado_lote,
+    precisa_atualizar_mercado_hoje,
+    registrar_indexadores_mercado,
+)
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-
-BASE_DIR = Path(__file__).resolve().parent.parent
-DATA_DIR = BASE_DIR / "data"
+logging.basicConfig(
+    level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s"
+)
+logger = logging.getLogger(__name__)
 
 SERIES_BCB = {
     "selic_meta_aa": 432,
@@ -49,21 +63,6 @@ HEADERS = {
 }
 
 
-def garantir_tabela_indexadores():
-  with get_conn() as conn:
-    with conn.cursor() as cur:
-      cur.execute("""
-          CREATE TABLE IF NOT EXISTS indexadores_mercado (
-              id SERIAL PRIMARY KEY,
-              data_coleta TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-              selic_meta_aa NUMERIC(8, 4),
-              cdi_anualizado_aa NUMERIC(8, 4),
-              ipca_mensal NUMERIC(8, 4)
-          );
-      """)
-
-
-# 1. INDEXADORES BANCO CENTRAL
 def buscar_indexadores() -> dict:
   dados = {}
   for nome, codigo in SERIES_BCB.items():
@@ -78,7 +77,6 @@ def buscar_indexadores() -> dict:
   return dados
 
 
-# 2. FORMATAÇÃO DE TAXAS PARA LLM (COM SUPORTE A CDI + SPREAD)
 def formatar_taxa_legivel(remuneracao: dict, cdi_atual: float) -> str:
   indexador = str(remuneracao.get("indexer", "OUTRO")).upper()
   perc_cdi = remuneracao.get("indexerPercentage")
@@ -113,7 +111,75 @@ def formatar_taxa_legivel(remuneracao: dict, cdi_atual: float) -> str:
   return f"Indexador {indexador}"
 
 
-# 3. TESOURO DIRETO (FONTE OFICIAL UNIFICADA)
+def gerar_catalogo_referencia_didatico(selic: float, cdi_hoje: float) -> list[dict]:
+  """Fallback didático caso endpoints Open Finance estejam bloqueados por WAF/mTLS."""
+  selic_ref = selic if selic > 0 else 13.75
+  cdi_ref = cdi_hoje if cdi_hoje > 0 else 13.65
+  return [
+      {
+          "categoria": "Tesouro Direto",
+          "instituicao": "Tesouro Nacional (Referência Didática)",
+          "produto": "Tesouro Selic",
+          "emissor": "Governo Federal",
+          "rentabilidade": f"Selic ({selic_ref:.2f}% a.a.) + 0,05% a.a.",
+          "isento_ir": False,
+          "aplicacao_minima_brl": 150.0,
+          "vencimento_ou_prazo": "Liquidez Diária (D+1)",
+          "descricao_completa": (
+              f"Título Público Tesouro Selic rendendo Selic ({selic_ref:.2f}% a.a.) + 0,05% a.a. "
+              "Liquidez diária garantida pelo Tesouro Nacional, baixo risco soberano, "
+              "ideal para estudo de reserva de emergência. Incide tabela regressiva de IR (22,5% a 15%)."
+          ),
+      },
+      {
+          "categoria": "Renda Fixa Bancária",
+          "instituicao": "Bancos Comerciais (Referência Didática)",
+          "produto": "CDB Liquidez Diária 100% CDI",
+          "emissor": "Instituição Bancária",
+          "rentabilidade": f"100% do CDI (equivale a ~{cdi_ref:.2f}% a.a. hoje)",
+          "isento_ir": False,
+          "aplicacao_minima_brl": 100.0,
+          "vencimento_ou_prazo": "Liquidez Diária (resgate imediato)",
+          "descricao_completa": (
+              f"CDB de Liquidez Diária rendendo 100% do CDI (~{cdi_ref:.2f}% a.a.). "
+              "Possui garantia do FGC até R$ 250 mil por CPF e instituição, resgate diário e "
+              "incidência da tabela regressiva de IR."
+          ),
+      },
+      {
+          "categoria": "Renda Fixa Bancária",
+          "instituicao": "Bancos Comerciais (Referência Didática)",
+          "produto": "LCI / LCA Pós-fixada 92% CDI",
+          "emissor": "Instituição Bancária",
+          "rentabilidade": f"92% do CDI (equivale a ~{round(cdi_ref * 0.92, 2):.2f}% a.a. líquido)",
+          "isento_ir": True,
+          "aplicacao_minima_brl": 1000.0,
+          "vencimento_ou_prazo": "Carência mínima regulatória (9 a 12 meses)",
+          "descricao_completa": (
+              f"LCI/LCA (Letra de Crédito Imobiliário / do Agronegócio) rendendo 92% do CDI "
+              f"(~{round(cdi_ref * 0.92, 2):.2f}% a.a. livre de impostos). "
+              "Isento de Imposto de Renda para Pessoa Física e protegido pelo FGC, porém exige "
+              "respeitar o prazo de carência antes do resgate."
+          ),
+      },
+      {
+          "categoria": "Crédito Privado",
+          "instituicao": "Securitizadoras / Empresas (Referência Didática)",
+          "produto": "CRI / CRA / Debênture Incentivada IPCA+",
+          "emissor": "Empresas Privadas",
+          "rentabilidade": "IPCA + 6,50% a.a.",
+          "isento_ir": True,
+          "aplicacao_minima_brl": 1000.0,
+          "vencimento_ou_prazo": "Médio/Longo Prazo (3 a 7 anos)",
+          "descricao_completa": (
+              "Títulos de Crédito Privado (CRI, CRA e Debêntures Incentivadas) indexados à inflação "
+              "(IPCA + taxa prefixada). Isentos de IR para Pessoa Física, mas NÃO possuem garantia "
+              "do FGC e têm maior risco de crédito e menor liquidez."
+          ),
+      },
+  ]
+
+
 def buscar_tesouro_direto() -> list[dict]:
   url = (
       "https://www.tesourodireto.com.br/json/br/com/b3/tesourodireto/service/api/treasurybondsinfo.json"
@@ -163,74 +229,94 @@ def buscar_tesouro_direto() -> list[dict]:
             ),
         })
   except Exception as e:
-    print(f"   [Aviso Tesouro] {e}")
+    logger.warning("Portal Tesouro Direto indisponível: %s", e)
 
   return ofertas_tesouro
 
 
-# 4. OPEN FINANCE BRASIL (RENDA FIXA, CRÉDITO PRIVADO E FALLBACK TESOURO)
 def _consultar_endpoint_of(
     banco: str, categoria: str, url: str, cdi_hoje: float
 ) -> list[dict]:
   ofertas = []
-  try:
-    sep = "&" if "?" in url else "?"
-    resp = requests.get(
-        f"{url}{sep}page-size=100", headers=HEADERS, timeout=15, verify=False
-    )
-    if resp.status_code != 200:
-      return []
-    itens = resp.json().get("data", [])
+  # No Open Finance Brasil, APIs de dados abertos são /open-banking/opendata-investments/v1/...
+  # Endpoints /open-banking/bank-fixed-incomes/v1/... são transacionais (exigem mTLS/consentimento -> HTTP 400).
+  urls_tentativa = [url]
+  if "/opendata-investments/" not in url:
+    for segmento in ("bank-fixed-incomes", "credit-fixed-incomes", "treasure-titles"):
+      if f"/open-banking/{segmento}/" in url:
+        urls_tentativa.insert(
+            0,
+            url.replace(
+                f"/open-banking/{segmento}/",
+                f"/open-banking/opendata-investments/v1/{segmento.replace('-incomes', '-investments')}",
+            ),
+        )
 
-    for item in itens:
-      tipo = (
-          item.get("investmentType")
-          or item.get("bondType")
-          or item.get("titleName")
-          or categoria
+  for candidato in urls_tentativa:
+    try:
+      sep = "&" if "?" in candidato else "?"
+      resp = requests.get(
+          f"{candidato}{sep}page-size=100",
+          headers=HEADERS,
+          timeout=12,
+          verify=False,
       )
-      remun = item.get("interestRate") or item.get("remuneration") or {}
-      taxa_texto = formatar_taxa_legivel(remun, cdi_hoje)
-
-      # Descarta ofertas sem indexador ou percentual explícito para não poluir o RAG
-      if "OUTRO" in taxa_texto or taxa_texto.startswith("Indexador "):
+      if resp.status_code != 200:
+        continue
+      itens = resp.json().get("data", [])
+      if not itens:
         continue
 
-      minimo = item.get("minimumInvestmentAmount", {}).get(
-          "amount", "Não informado"
-      )
-      prazo = (
-          item.get("term", {}).get("days")
-          or item.get("maturityDate")
-          or item.get("dueDate", "Não informado")
-      )
-      emissor = (
-          item.get("issuer", {}).get("issuerName")
-          or ("Governo Federal" if categoria == "Tesouro Direto" else banco)
-      )
+      for item in itens:
+        tipo = (
+            item.get("investmentType")
+            or item.get("bondType")
+            or item.get("titleName")
+            or categoria
+        )
+        remun = item.get("interestRate") or item.get("remuneration") or {}
+        taxa_texto = formatar_taxa_legivel(remun, cdi_hoje)
 
-      isento_ir = tipo in ["LCI", "LCA", "CRI", "CRA"] or bool(
-          item.get("taxExemption")
-      )
+        if "OUTRO" in taxa_texto or taxa_texto.startswith("Indexador "):
+          continue
 
-      ofertas.append({
-          "categoria": categoria,
-          "instituicao": banco,
-          "produto": str(tipo),
-          "emissor": str(emissor),
-          "rentabilidade": taxa_texto,
-          "isento_ir": isento_ir,
-          "aplicacao_minima_brl": minimo,
-          "vencimento_ou_prazo": str(prazo),
-          "descricao_completa": (
-              f"{tipo} ({categoria}) distribuído por {banco} (Emissor: {emissor}) "
-              f"rendendo {taxa_texto}. Aplicação mínima: R$ {minimo}. "
-              f"Prazo/Vencimento: {prazo}. "
-              f"{'Isento de Imposto de Renda para Pessoa Física.' if isento_ir else 'Incide tabela regressiva de IR.'}"
-          ),
-      })
-  except Exception:
-    pass
+        minimo = item.get("minimumInvestmentAmount", {}).get(
+            "amount", "Não informado"
+        )
+        prazo = (
+            item.get("term", {}).get("days")
+            or item.get("maturityDate")
+            or item.get("dueDate", "Não informado")
+        )
+        emissor = (
+            item.get("issuer", {}).get("issuerName")
+            or ("Governo Federal" if categoria == "Tesouro Direto" else banco)
+        )
+
+        isento_ir = tipo in ["LCI", "LCA", "CRI", "CRA"] or bool(
+            item.get("taxExemption")
+        )
+
+        ofertas.append({
+            "categoria": categoria,
+            "instituicao": banco,
+            "produto": str(tipo),
+            "emissor": str(emissor),
+            "rentabilidade": taxa_texto,
+            "isento_ir": isento_ir,
+            "aplicacao_minima_brl": minimo,
+            "vencimento_ou_prazo": str(prazo),
+            "descricao_completa": (
+                f"{tipo} ({categoria}) distribuído por {banco} (Emissor: {emissor}) "
+                f"rendendo {taxa_texto}. Aplicação mínima: R$ {minimo}. "
+                f"Prazo/Vencimento: {prazo}. "
+                f"{'Isento de Imposto de Renda para Pessoa Física.' if isento_ir else 'Incide tabela regressiva de IR.'}"
+            ),
+        })
+      if ofertas:
+        break
+    except Exception:
+      continue
   return ofertas
 
 
@@ -249,8 +335,9 @@ def buscar_open_finance(
   try:
     r = requests.get(url_dir, headers=HEADERS, timeout=25, verify=False)
     participantes = r.json()
-    print(
-        f"   -> {len(participantes)} instituições encontradas no diretório Open Finance."
+    logger.info(
+        "%d instituições encontradas no diretório Open Finance.",
+        len(participantes),
     )
 
     for inst in participantes:
@@ -276,11 +363,9 @@ def buscar_open_finance(
             if categoria:
               tarefas.append((banco, categoria, url))
   except Exception as e:
-    print(f"   [Aviso Diretório Open Finance] {e}")
+    logger.warning("Diretório Open Finance indisponível: %s", e)
 
-  print(
-      f"   -> {len(tarefas)} endpoints de investimentos mapeados. Consultando..."
-  )
+  logger.info("%d endpoints mapeados. Consultando em paralelo...", len(tarefas))
 
   ofertas = []
   vistos_tesouro = set()
@@ -299,7 +384,6 @@ def buscar_open_finance(
           vistos_tesouro.add(chave)
           oferta["instituicao"] = "Tesouro Nacional (Via Open Finance)"
         else:
-          # Evita ofertas duplicadas idênticas da mesma instituição/emissor e taxa
           chave_of = (
               f"{oferta['instituicao']}_{oferta['produto']}_{oferta['emissor']}_{oferta['rentabilidade']}_{oferta['vencimento_ou_prazo']}"
           )
@@ -312,37 +396,25 @@ def buscar_open_finance(
   return ofertas
 
 
-def precisa_atualizar_hoje() -> bool:
-  garantir_tabela_indexadores()
-  with get_conn() as conn:
-    with conn.cursor() as cur:
-      cur.execute(
-          "SELECT 1 FROM indexadores_mercado WHERE DATE(data_coleta) = CURRENT_DATE LIMIT 1;"
-      )
-      return cur.fetchone() is None
-
-
-def gerar_base_completa(forcar: bool = False) -> dict:
-  garantir_tabela_indexadores()
-
-  if not forcar and not precisa_atualizar_hoje():
+def sincronizar_base_mercado(forcar: bool = False) -> dict:
+  if not forcar and not precisa_atualizar_mercado_hoje():
     return {"status": "ja_atualizado"}
 
-  print("1/3 Buscando Selic, CDI e IPCA no Banco Central...")
+  logger.info("1/3 Buscando Selic, CDI e IPCA no Banco Central...")
   indexadores = buscar_indexadores()
   selic = indexadores["selic_meta_aa"]["valor"]
   cdi_hoje = indexadores["cdi_anualizado_aa"]["valor"]
   ipca = indexadores["ipca_mensal"]["valor"]
 
-  print("2/3 Buscando títulos do Tesouro Direto...")
+  logger.info("2/3 Buscando títulos do Tesouro Direto...")
   tesouro = buscar_tesouro_direto()
   usar_fallback_tesouro = len(tesouro) == 0
   if usar_fallback_tesouro:
-    print(
-        "   -> Portal do Tesouro fechado/bloqueado agora. Ativando fallback via Open Finance..."
+    logger.info(
+        "Portal do Tesouro indisponível. Ativando fallback via Open Finance..."
     )
 
-  print(
+  logger.info(
       "3/3 Buscando CDB, LCI, LCA, CRI, CRA e Debêntures no Open Finance..."
   )
   ofertas_of = buscar_open_finance(
@@ -350,6 +422,11 @@ def gerar_base_completa(forcar: bool = False) -> dict:
   )
 
   todas_ofertas = tesouro + ofertas_of
+  if not todas_ofertas:
+    logger.warning(
+        "APIs externas não retornaram ofertas públicas (HTTP 400/WAF). Carregando catálogo didático ancorado em Selic/CDI reais..."
+    )
+    todas_ofertas = gerar_catalogo_referencia_didatico(selic, cdi_hoje)
 
   saida = {
       "contexto_mercado": {
@@ -376,18 +453,9 @@ def gerar_base_completa(forcar: bool = False) -> dict:
   ) as f:
     json.dump(saida, f, ensure_ascii=False, indent=2)
 
-  with get_conn() as conn:
-    with conn.cursor() as cur:
-      cur.execute(
-          """
-          INSERT INTO indexadores_mercado (selic_meta_aa, cdi_anualizado_aa, ipca_mensal)
-          VALUES (%s, %s, %s);
-          """,
-          (selic, cdi_hoje, ipca),
-      )
-
+  registrar_indexadores_mercado(selic, cdi_hoje, ipca)
   total_indexados = indexar_ofertas_mercado_lote(todas_ofertas)
-  print(f"   -> {total_indexados} vetores indexados em lote no pgvector!")
+  logger.info("%d vetores indexados em lote no pgvector!", total_indexados)
 
   return {
       "status": "atualizado",
@@ -404,4 +472,4 @@ def gerar_base_completa(forcar: bool = False) -> dict:
 
 
 if __name__ == "__main__":
-  print(gerar_base_completa(forcar=True))
+  print(sincronizar_base_mercado(forcar=True))

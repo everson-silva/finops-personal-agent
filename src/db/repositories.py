@@ -1,83 +1,17 @@
 import json
-import os
-from pathlib import Path
 import pandas as pd
-import psycopg
-from pgvector.psycopg import register_vector
-import requests
-
-DB_DSN = os.getenv(
-    "DATABASE_URL",
-    "postgresql://lume_user:lume_password@localhost:5432/lume_tally",
-)
-OLLAMA_BASE_URL = "http://localhost:11434"
-EMBED_MODEL = "nomic-embed-text"
-
-BASE_DIR = Path(__file__).resolve().parent.parent
-DATA_DIR = BASE_DIR / "data"
-
-
-def get_conn():
-  conn = psycopg.connect(DB_DSN, autocommit=True)
-  register_vector(conn)
-  return conn
-
-
-def gerar_embedding(texto: str) -> list[float] | None:
-  """Gera o embedding de um único texto (usado nas perguntas do chat)."""
-  resultado = gerar_embeddings_lote([texto])
-  return resultado[0] if resultado else None
-
-
-def gerar_embeddings_lote(
-    textos: list[str], batch_size: int = 128
-) -> list[list[float] | None]:
-  """Gera embeddings em lote via /api/embed do Ollama (muito mais rápido para centenas de ofertas)."""
-  if not textos:
-    return []
-
-  todos_embeddings: list[list[float] | None] = []
-
-  for i in range(0, len(textos), batch_size):
-    lote = textos[i : i + batch_size]
-    try:
-      r = requests.post(
-          f"{OLLAMA_BASE_URL}/api/embed",
-          json={"model": EMBED_MODEL, "input": lote},
-          timeout=60,
-      )
-      r.raise_for_status()
-      embs = r.json().get("embeddings", [])
-      if len(embs) == len(lote):
-        todos_embeddings.extend(embs)
-        continue
-    except Exception:
-      pass
-
-    # Fallback para versões antigas do Ollama (/api/embeddings item a item)
-    for texto in lote:
-      try:
-        r_single = requests.post(
-            f"{OLLAMA_BASE_URL}/api/embeddings",
-            json={"model": EMBED_MODEL, "prompt": texto},
-            timeout=30,
-        )
-        r_single.raise_for_status()
-        todos_embeddings.append(r_single.json().get("embedding"))
-      except Exception:
-        todos_embeddings.append(None)
-
-  return todos_embeddings
+from config import SEED_DIR
+from .connection import get_conn
+from .vector_store import gerar_embeddings_lote
 
 
 def inicializar_seed():
-  """Popula o banco uma única vez com os dados da pasta data/ (Demo Lucas + Conceitos)."""
+  """Popula o banco uma única vez com os dados iniciais de data/seed/."""
   with get_conn() as conn:
     with conn.cursor() as cur:
-      # 1. Verifica se já existe usuário demo
       cur.execute("SELECT id FROM usuarios WHERE is_demo = TRUE LIMIT 1;")
-      if cur.fetchone() is None and (DATA_DIR / "perfil_usuario.json").exists():
-        with open(DATA_DIR / "perfil_usuario.json", encoding="utf-8") as f:
+      if cur.fetchone() is None and (SEED_DIR / "perfil_usuario.json").exists():
+        with open(SEED_DIR / "perfil_usuario.json", encoding="utf-8") as f:
           p = json.load(f)
 
         cur.execute(
@@ -103,9 +37,8 @@ def inicializar_seed():
         )
         demo_id = cur.fetchone()[0]
 
-        # Migra contas_fixas.csv
-        if (DATA_DIR / "contas_fixas.csv").exists():
-          df_fixas = pd.read_csv(DATA_DIR / "contas_fixas.csv")
+        if (SEED_DIR / "contas_fixas.csv").exists():
+          df_fixas = pd.read_csv(SEED_DIR / "contas_fixas.csv")
           for _, row in df_fixas.iterrows():
             desc = row.get("descricao") or row.get("conta") or "Conta Fixa"
             cur.execute(
@@ -116,9 +49,8 @@ def inicializar_seed():
                 (demo_id, row["categoria"], desc, float(row["valor"])),
             )
 
-        # Migra fatura_cartao.csv
-        if (DATA_DIR / "fatura_cartao.csv").exists():
-          df_cartao = pd.read_csv(DATA_DIR / "fatura_cartao.csv")
+        if (SEED_DIR / "fatura_cartao.csv").exists():
+          df_cartao = pd.read_csv(SEED_DIR / "fatura_cartao.csv")
           for _, row in df_cartao.iterrows():
             desc = (
                 row.get("descricao")
@@ -133,9 +65,8 @@ def inicializar_seed():
                 (demo_id, row["categoria"], desc, float(row["valor"])),
             )
 
-        # Migra historico_interacoes.csv
-        if (DATA_DIR / "historico_interacoes.csv").exists():
-          df_hist = pd.read_csv(DATA_DIR / "historico_interacoes.csv")
+        if (SEED_DIR / "historico_interacoes.csv").exists():
+          df_hist = pd.read_csv(SEED_DIR / "historico_interacoes.csv")
           for _, row in df_hist.iterrows():
             cur.execute(
                 """
@@ -151,15 +82,14 @@ def inicializar_seed():
                 ),
             )
 
-      # 2. Indexa conceitos_financeiros.json em lote na tabela vetorial (global: usuario_id IS NULL)
       cur.execute(
           "SELECT COUNT(*) FROM documentos_vetoriais WHERE usuario_id IS NULL AND fonte LIKE 'conceitos_%';"
       )
       if (
           cur.fetchone()[0] == 0
-          and (DATA_DIR / "conceitos_financeiros.json").exists()
+          and (SEED_DIR / "conceitos_financeiros.json").exists()
       ):
-        with open(DATA_DIR / "conceitos_financeiros.json", encoding="utf-8") as f:
+        with open(SEED_DIR / "conceitos_financeiros.json", encoding="utf-8") as f:
           conceitos = json.load(f)
 
         itens = conceitos if isinstance(conceitos, list) else [conceitos]
@@ -179,37 +109,6 @@ def inicializar_seed():
               """,
               registros,
           )
-
-
-def indexar_ofertas_mercado_lote(ofertas: list[dict]) -> int:
-  """Substitui e indexa em lote todas as ofertas de mercado (Tesouro + Open Finance) no pgvector."""
-  if not ofertas:
-    return 0
-
-  textos = [o["descricao_completa"] for o in ofertas]
-  embeddings = gerar_embeddings_lote(textos, batch_size=128)
-
-  registros = []
-  for idx, (oferta, texto, emb) in enumerate(zip(ofertas, textos, embeddings)):
-    if emb is not None:
-      fonte_tag = f"mercado_{oferta['categoria']}_{oferta['instituicao']}_{idx}"
-      registros.append((fonte_tag, texto, emb))
-
-  with get_conn() as conn:
-    with conn.cursor() as cur:
-      cur.execute(
-          "DELETE FROM documentos_vetoriais WHERE usuario_id IS NULL AND fonte LIKE 'mercado_%';"
-      )
-      if registros:
-        cur.executemany(
-            """
-            INSERT INTO documentos_vetoriais (usuario_id, fonte, conteudo, embedding)
-            VALUES (NULL, %s, %s, %s);
-            """,
-            registros,
-        )
-
-  return len(registros)
 
 
 def listar_usuarios() -> list[dict]:
@@ -267,70 +166,6 @@ def inserir_transacao(
           """,
           (usuario_id, origem, tipo, categoria, descricao, valor),
       )
-
-
-def indexar_documento_usuario(usuario_id: int, fonte: str, texto: str):
-  """Divide o texto do PDF/OCR em chunks e salva em lote com embeddings no pgvector."""
-  chunks = [
-      texto[i : i + 800]
-      for i in range(0, len(texto), 700)
-      if texto[i : i + 800].strip()
-  ]
-  if not chunks:
-    return
-
-  embeddings = gerar_embeddings_lote(chunks)
-  registros = [
-      (usuario_id, fonte, chunk, emb)
-      for chunk, emb in zip(chunks, embeddings)
-      if emb is not None
-  ]
-
-  if registros:
-    with get_conn() as conn:
-      with conn.cursor() as cur:
-        cur.executemany(
-            """
-            INSERT INTO documentos_vetoriais (usuario_id, fonte, conteudo, embedding)
-            VALUES (%s, %s, %s, %s);
-            """,
-            registros,
-        )
-
-
-def buscar_contexto_vetorial(
-    usuario_id: int, pergunta: str, limite: int = 3
-) -> str:
-  """Busca semântica no pgvector (documentos do usuário + base educativa global)."""
-  emb = gerar_embedding(pergunta)
-  with get_conn() as conn:
-    with conn.cursor() as cur:
-      if emb is not None:
-        cur.execute(
-            """
-            SELECT fonte, conteudo
-            FROM documentos_vetoriais
-            WHERE usuario_id = %s OR usuario_id IS NULL
-            ORDER BY embedding <=> %s::vector
-            LIMIT %s;
-            """,
-            (usuario_id, emb, limite),
-        )
-      else:
-        cur.execute(
-            """
-            SELECT fonte, conteudo
-            FROM documentos_vetoriais
-            WHERE usuario_id = %s OR usuario_id IS NULL
-            LIMIT %s;
-            """,
-            (usuario_id, limite),
-        )
-      resultados = cur.fetchall()
-
-  if not resultados:
-    return "Nenhum trecho complementar encontrado."
-  return "\n".join(f"[{r[0]}]: {r[1]}" for r in resultados)
 
 
 def obter_dados_completos_usuario(usuario_id: int) -> dict:
@@ -402,3 +237,45 @@ def salvar_historico_db(usuario_id: int, topico: str, resumo: str, meta: str):
           """,
           (usuario_id, topico, resumo, meta),
       )
+
+
+def precisa_atualizar_mercado_hoje() -> bool:
+  with get_conn() as conn:
+    with conn.cursor() as cur:
+      cur.execute(
+          "SELECT 1 FROM indexadores_mercado WHERE DATE(data_coleta) = CURRENT_DATE LIMIT 1;"
+      )
+      return cur.fetchone() is None
+
+
+def registrar_indexadores_mercado(selic: float, cdi: float, ipca: float):
+  with get_conn() as conn:
+    with conn.cursor() as cur:
+      cur.execute(
+          """
+          INSERT INTO indexadores_mercado (selic_meta_aa, cdi_anualizado_aa, ipca_mensal)
+          VALUES (%s, %s, %s);
+          """,
+          (selic, cdi, ipca),
+      )
+
+
+def obter_indexadores_atuais() -> dict:
+  with get_conn() as conn:
+    with conn.cursor() as cur:
+      cur.execute(
+          """
+          SELECT data_coleta, selic_meta_aa, cdi_anualizado_aa, ipca_mensal
+          FROM indexadores_mercado
+          ORDER BY id DESC LIMIT 1;
+          """
+      )
+      row = cur.fetchone()
+      if row:
+        return {
+            "data_coleta": row[0].strftime("%d/%m/%Y %H:%M"),
+            "selic": float(row[1]),
+            "cdi": float(row[2]),
+            "ipca": float(row[3]),
+        }
+  return {"data_coleta": "Não coletado", "selic": 0.0, "cdi": 0.0, "ipca": 0.0}
