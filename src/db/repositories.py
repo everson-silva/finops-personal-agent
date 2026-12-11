@@ -157,6 +157,10 @@ def inserir_transacao(
     descricao: str,
     valor: float,
 ):
+  origem_limpa = str(origem or "documento")[:30]
+  tipo_limpo = str(tipo or "despesa")[:20]
+  categoria_limpa = str(categoria or "Outros")[:60]
+  descricao_limpa = str(descricao or "Lançamento")[:200]
   with get_conn() as conn:
     with conn.cursor() as cur:
       cur.execute(
@@ -164,7 +168,14 @@ def inserir_transacao(
           INSERT INTO transacoes (usuario_id, origem, tipo, categoria, descricao, valor)
           VALUES (%s, %s, %s, %s, %s, %s);
           """,
-          (usuario_id, origem, tipo, categoria, descricao, valor),
+          (
+              usuario_id,
+              origem_limpa,
+              tipo_limpo,
+              categoria_limpa,
+              descricao_limpa,
+              valor,
+          ),
       )
 
 

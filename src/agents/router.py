@@ -7,14 +7,52 @@ from .investment_agent import agente_educador_investimentos
 
 
 def classificar_intencao(pergunta: str, historico_chat: str = "") -> str:
-  """Roteador contextual que considera o histórico recente para não bloquear perguntas curtas."""
+  """Roteador híbrido (regras determinísticas de alta precisão + LLM contextual)."""
+  p_low = pergunta.lower()
+
+  # 1. Regras determinísticas para perguntas claras de investimento/aplicação/taxas
+  termos_invest = [
+      "aplicar",
+      "investir",
+      "investimento",
+      "investimentos",
+      "onde colocar",
+      "onde guardar",
+      "render",
+      "rendimento",
+      "selic",
+      "cdi",
+      "ipca",
+      "tesouro",
+      "cdb",
+      "rdb",
+      "lci",
+      "lca",
+      "cri",
+      "cra",
+      "debênture",
+      "debenture",
+      "liquidez",
+      "reserva de emergência",
+      "reserva de emergencia",
+      "open finance",
+      "taxa",
+      "taxas",
+      "juros",
+      "poupanca",
+      "poupança",
+  ]
+  if any(t in p_low for t in termos_invest):
+    return "INVESTIMENTOS"
+
+  # 2. Classificação contextual via LLM para casos abertos ou ambíguos
   prompt_roteador = f"""Classifique a intenção da pergunta atual do usuário em APENAS UMA destas 3 rotas:
-- "ORCAMENTO": gastos, despesas, saldo, faturas, renda, economia mensal, metas de corte ou lançamento de valores.
-- "INVESTIMENTOS": dúvidas sobre investimentos, economia, indexadores (Selic, CDI, IPCA), títulos (Tesouro Direto, CDB, RDB, LCI, LCA, CRI, CRA, Debêntures), liquidez, imposto de renda em aplicações, reserva de emergência ou continuação de perguntas anteriores sobre mercado financeiro.
+- "ORCAMENTO": gastos, despesas, saldo, faturas, renda, economia mensal, detalhamento de extrato ou lançamento de valores.
+- "INVESTIMENTOS": dúvidas sobre investimentos, onde aplicar dinheiro, indexadores (Selic, CDI, IPCA), títulos (Tesouro Direto, CDB, RDB, LCI, LCA, CRI, CRA, Debêntures), liquidez, imposto de renda em aplicações, reserva de emergência ou continuação de perguntas anteriores sobre mercado financeiro.
 - "FORA_ESCOPO": assuntos totalmente sem relação com dinheiro, economia, orçamento ou finanças (ex: clima, futebol, receitas culinárias, programação).
 
-Contexto recente da conversa:
-{historico_chat}
+Contexto recente da conversa (use apenas se a pergunta atual for uma continuação curta):
+{historico_chat[-600:]}
 
 Retorne APENAS JSON válido: {{"rota": "ORCAMENTO" | "INVESTIMENTOS" | "FORA_ESCOPO"}}
 Pergunta atual: "{pergunta}" """
@@ -42,7 +80,7 @@ def responder_com_roteamento(
   historico_chat = (
       "\n".join(
           f"{'Usuário' if m['role'] == 'user' else 'Lume Tally'}: {m['content']}"
-          for m in mensagens_anteriores[-6:]
+          for m in mensagens_anteriores[-4:]
       )
       or "Início da conversa."
   )
